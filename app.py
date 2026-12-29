@@ -1,221 +1,719 @@
-import os, re, json, math, asyncio, tempfile, subprocess
+import os
+import re
+import json
+import math
+import asyncio
+import tempfile
 from pathlib import Path
+
 import streamlit as st
-from PIL import Image, ImageDraw, ImageFont
 import numpy as np
-from moviepy.editor import ImageSequenceClip, AudioFileClip, CompositeAudioClip
+from PIL import Image, ImageDraw, ImageFont, ImageFilter
+from moviepy.editor import ImageSequenceClip, AudioFileClip
 import edge_tts
 
-W, H, FPS = 720, 1280, 24
+W, H, FPS = 720, 1280, 15
 OUT = Path("outputs")
 OUT.mkdir(exist_ok=True)
 
-def font(size, bold=False):
-    candidates = [
-        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"
+# -------------------------------
+# CONFIGURACION
+# -------------------------------
+
+def get_font(size, bold=False):
+    paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+        if bold else
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
+        if bold else
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"
     ]
-    for p in candidates:
-        if os.path.exists(p):
-            return ImageFont.truetype(p, size)
+
+    for path in paths:
+        if os.path.exists(path):
+            return ImageFont.truetype(path, size)
+
     return ImageFont.load_default()
 
-def wrap(draw, text, fnt, maxw):
+
+def gradient(t, scene):
+    top = np.array([5, 18, 48], dtype=float)
+    bottom = np.array([0, 125, 145], dtype=float)
+
+    y = np.linspace(0, 1, H)[:, None, None]
+    arr = top * (1-y) + bottom * y
+    arr = np.repeat(arr, W, axis=1)
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    cx = W * (0.5 + 0.15 * math.sin(t * 0.4))
+    cy = H * 0.35
+
+    glow = np.exp(
+        -(((xx-cx)/(W*0.6))**2 +
+          ((yy-cy)/(H*0.4))**2)
+    ) * 38
+
+    arr = np.clip(arr + glow[:, :, None], 0, 255)
+
+    return Image.fromarray(arr.astype("uint8"), "RGB")
+
+
+def rounded_text(draw, xy, text, fnt, fill, anchor=None):
+    draw.text(
+        xy,
+        text,
+        font=fnt,
+        fill=fill,
+        stroke_width=2,
+        stroke_fill=(0, 0, 0, 110),
+        anchor=anchor
+    )
+
+
+def wrap_text(draw, text, fnt, max_width):
     words = str(text).split()
-    lines, cur = [], ""
+    lines = []
+    current = ""
+
     for word in words:
-        test = (cur + " " + word).strip()
-        if draw.textbbox((0,0), test, font=fnt)[2] <= maxw:
-            cur = test
+        test = (current + " " + word).strip()
+
+        if draw.textbbox((0, 0), test, font=fnt)[2] < max_width:
+            current = test
         else:
-            if cur: lines.append(cur)
-            cur = word
-    if cur: lines.append(cur)
+            if current:
+                lines.append(current)
+            current = word
+
+    if current:
+        lines.append(current)
+
     return lines
 
-def gradient_bg(t, scene):
-    y = np.linspace(0,1,H)[:,None,None]
-    top = np.array([8,28,65])[None,None,:]
-    bottom = np.array([5,130,151])[None,None,:]
-    arr = (top*(1-y)+bottom*y).astype(np.uint8)
-    arr = np.repeat(arr, W, axis=1)
-    # soft glow
-    yy, xx = np.mgrid[0:H,0:W]
-    cx, cy = W*(.72 + .04*math.sin(t*1.5)), H*.34
-    glow = np.exp(-(((xx-cx)**2)/(W*.55)**2 + ((yy-cy)**2)/(H*.3)**2))*34
-    arr = np.clip(arr.astype(float)+glow[:,:,None],0,255).astype(np.uint8)
-    return Image.fromarray(arr, "RGB")
+
+# -------------------------------
+# ESCENAS VISUALES
+# -------------------------------
+
+def draw_sun(draw, t):
+    x = 530 + int(math.sin(t) * 15)
+    y = 420
+
+    draw.ellipse(
+        (x-85, y-85, x+85, y+85),
+        fill=(255, 194, 100, 45)
+    )
+
+    draw.ellipse(
+        (x-57, y-57, x+57, y+57),
+        fill=(255, 213, 135, 255)
+    )
+
+
+def draw_ocean(draw, t):
+    draw.polygon(
+        [(0, 780), (720, 700), (720, 1280), (0, 1280)],
+        fill=(0, 105, 140, 255)
+    )
+
+    for i in range(12):
+        y = 820 + i * 37
+        shift = int(math.sin(t*1.5+i)*30)
+
+        draw.arc(
+            (-100+shift, y, 850+shift, y+90),
+            0, 180,
+            fill=(100, 230, 230, 150),
+            width=4
+        )
+
+
+def draw_palm(draw, x, y, scale=1):
+    draw.line(
+        (x, y, x+35*scale, y-260*scale),
+        fill=(100, 65, 40, 255),
+        width=int(17*scale)
+    )
+
+    cx = x + 35*scale
+    cy = y - 260*scale
+
+    for angle in [-165, -140, -115, -90, -65, -40, -15]:
+        ex = cx + 145*scale*math.cos(math.radians(angle))
+        ey = cy + 85*scale*math.sin(math.radians(angle))
+
+        draw.line(
+            (cx, cy, ex, ey),
+            fill=(35, 165, 100, 255),
+            width=int(17*scale)
+        )
+
+
+def draw_island(draw, t):
+    draw_sun(draw, t)
+    draw_ocean(draw, t)
+
+    # Islas en profundidad
+    draw.polygon(
+        [(0, 790), (150, 570), (310, 760),
+         (470, 560), (720, 770), (720, 920), (0, 920)],
+        fill=(20, 105, 90, 255)
+    )
+
+    draw.polygon(
+        [(0, 850), (190, 690), (360, 830),
+         (530, 680), (720, 850), (720, 1020), (0, 1020)],
+        fill=(8, 75, 70, 255)
+    )
+
+    draw_palm(draw, 100, 920, 1.0)
+    draw_palm(draw, 610, 930, 0.7)
+
+
+def draw_hotel(draw, t):
+    draw_sun(draw, t)
+
+    # Edificio con volumen
+    draw.polygon(
+        [(175, 500), (450, 410), (565, 475),
+         (565, 890), (175, 980)],
+        fill=(225, 235, 235, 255)
+    )
+
+    draw.polygon(
+        [(450, 410), (565, 475), (565, 890), (450, 830)],
+        fill=(125, 165, 175, 255)
+    )
+
+    # Ventanas
+    for row in range(6):
+        for col in range(4):
+            x = 210 + col*55
+            y = 540 + row*55 - col*15
+
+            draw.rounded_rectangle(
+                (x, y, x+32, y+40),
+                radius=5,
+                fill=(25, 105, 145, 255)
+            )
+
+    # Piscina
+    draw.polygon(
+        [(20, 1000), (500, 900), (720, 1010),
+         (220, 1140)],
+        fill=(25, 195, 220, 255)
+    )
+
+    draw.line(
+        (60, 1020, 510, 930),
+        fill=(180, 250, 255, 220),
+        width=7
+    )
+
+
+def draw_globe(draw, t):
+    cx, cy = 360, 780
+    r = 215
+
+    draw.ellipse(
+        (cx-r-15, cy-r-15, cx+r+15, cy+r+15),
+        fill=(0, 175, 190, 50)
+    )
+
+    draw.ellipse(
+        (cx-r, cy-r, cx+r, cy+r),
+        fill=(15, 90, 150, 255),
+        outline=(130, 230, 245, 255),
+        width=7
+    )
+
+    # Meridianos
+    for width in [65, 125, 180]:
+        draw.ellipse(
+            (cx-width, cy-r, cx+width, cy+r),
+            outline=(120, 220, 235, 150),
+            width=3
+        )
+
+    for offset in [-100, 0, 100]:
+        draw.arc(
+            (cx-r, cy-r+offset, cx+r, cy+r+offset),
+            0, 180,
+            fill=(120, 220, 235, 170),
+            width=3
+        )
+
+    # Ruta aérea
+    draw.arc(
+        (cx-r-35, cy-r-20, cx+r+35, cy+r+40),
+        190, 340,
+        fill=(255, 220, 120, 255),
+        width=5
+    )
+
+    # Avión
+    px = cx + int(math.cos(t)*170)
+    py = cy + int(math.sin(t)*80)
+
+    draw.polygon(
+        [(px, py-18), (px+45, py),
+         (px, py+18), (px+8, py)],
+        fill=(255, 255, 255, 255)
+    )
+
+
+def draw_city(draw, t):
+    draw_sun(draw, t)
+
+    buildings = [
+        (40, 650, 160, 1000),
+        (170, 520, 290, 1000),
+        (310, 600, 430, 1000),
+        (455, 470, 590, 1000),
+        (610, 640, 720, 1000)
+    ]
+
+    for i, (x1, y1, x2, y2) in enumerate(buildings):
+        draw.rectangle(
+            (x1, y1, x2, y2),
+            fill=(25+i*9, 75+i*8, 110+i*8, 255)
+        )
+
+        for x in range(x1+15, x2-10, 30):
+            for y in range(y1+25, y2-30, 45):
+                draw.rectangle(
+                    (x, y, x+13, y+20),
+                    fill=(255, 220, 135, 230)
+                )
+
+    draw.rectangle(
+        (0, 1000, 720, 1280),
+        fill=(4, 45, 70, 255)
+    )
+
 
 def draw_scene(t, idx, title, subtitle, label):
-    im = gradient_bg(t, idx)
-    d = ImageDraw.Draw(im, "RGBA")
-    # ambient dots
-    for k in range(18):
-        x = int((k*97 + t*24*(1+k%3)) % W)
-        y = int((k*173 + 80) % H)
-        d.ellipse((x,y,x+4,y+4), fill=(255,255,255,65))
-    # stylized 2.5D tropical island / hotel scene
-    if idx % 4 in (0,1):
-        # sun
-        d.ellipse((500,160,640,300), fill=(255,203,111,235))
-        # layered hills
-        d.polygon([(0,760),(130,590),(280,735),(440,560),(720,740),(720,1000),(0,1000)], fill=(12,88,103,255))
-        d.polygon([(0,850),(180,700),(340,830),(520,680),(720,830),(720,1050),(0,1050)], fill=(9,64,79,255))
-        # sea bands
-        for j in range(5):
-            yy = 900+j*35
-            d.arc((-100,yy-40,820,yy+90), 5, 175, fill=(91,226,218,170), width=5)
-        # palm tree
-        px, py = 130, 810
-        d.line((px,py,px+28,510), fill=(100,60,38,255), width=18)
-        for ang in [-155,-125,-95,-65,-35]:
-            ex = px+28+int(145*math.cos(math.radians(ang)))
-            ey = 510+int(85*math.sin(math.radians(ang)))
-            d.line((px+28,510,ex,ey), fill=(44,190,125,255), width=15)
+    im = gradient(t, idx)
+    draw = ImageDraw.Draw(im, "RGBA")
+
+    scene_type = idx % 5
+
+    if scene_type == 0 or scene_type == 1:
+        draw_island(draw, t)
+    elif scene_type == 2:
+        draw_hotel(draw, t)
+    elif scene_type == 3:
+        draw_globe(draw, t)
     else:
-        # stylized hotel tower with dimensional side
-        d.polygon([(180,470),(470,390),(565,455),(565,870),(180,930)], fill=(235,241,240,255))
-        d.polygon([(470,390),(565,455),(565,870),(470,830)], fill=(166,194,198,255))
-        for r in range(6):
-            yy=500+r*60
-            d.polygon([(210,yy),(445,yy-45),(445,yy-12),(210,yy+34)], fill=(28,116,145,255))
-        d.rectangle((250,860,410,990), fill=(17,67,83,255))
-        d.ellipse((520,170,640,290), fill=(255,203,111,230))
-        # pool foreground
-        d.polygon([(40,990),(540,900),(720,1010),(220,1110)], fill=(30,190,210,220))
-        d.line((70,1015,520,935), fill=(190,250,245,220), width=8)
-    # glass title panel
-    d.rounded_rectangle((42,100,678,450), radius=34, fill=(3,18,40,155), outline=(255,255,255,65), width=2)
-    fsmall=font(24,True); ftitle=font(48,True); fsub=font(29)
-    d.text((76,135), label.upper(), font=fsmall, fill=(91,235,214,255))
-    lines=wrap(d,title,ftitle,550)
-    y=190
+        draw_city(draw, t)
+
+    # Particulas
+    for i in range(30):
+        x = int((i*91 + t*20*(i%3+1)) % W)
+        y = int((i*173 + 100) % H)
+
+        draw.ellipse(
+            (x, y, x+4, y+4),
+            fill=(255, 255, 255, 100)
+        )
+
+    # Panel principal
+    draw.rounded_rectangle(
+        (35, 105, 685, 445),
+        radius=35,
+        fill=(2, 15, 38, 205),
+        outline=(100, 230, 235, 120),
+        width=3
+    )
+
+    draw.text(
+        (70, 140),
+        label.upper(),
+        font=get_font(23, True),
+        fill=(80, 235, 210, 255)
+    )
+
+    title_font = get_font(47, True)
+    lines = wrap_text(draw, title, title_font, 550)
+
+    y = 200
     for line in lines[:3]:
-        d.text((76,y),line,font=ftitle,fill=(255,255,255,255),stroke_width=1,stroke_fill=(0,0,0,80)); y+=61
-    d.line((76,390,220,390), fill=(91,235,214,255), width=6)
-    sublines=wrap(d,subtitle,fsub,550)
-    sy=480
+        rounded_text(
+            draw,
+            (70, y),
+            line,
+            title_font,
+            (255, 255, 255, 255)
+        )
+        y += 62
+
+    draw.rounded_rectangle(
+        (70, 390, 220, 397),
+        radius=4,
+        fill=(65, 230, 210, 255)
+    )
+
+    # Subtitulo
+    sub_font = get_font(28)
+    sublines = wrap_text(draw, subtitle, sub_font, 560)
+
+    y = 480
     for line in sublines[:3]:
-        d.text((76,sy),line,font=fsub,fill=(231,247,250,255)); sy+=42
-    # branded footer
-    d.rounded_rectangle((42,1160,678,1230), radius=24, fill=(2,17,38,190))
-    d.text((68,1178),"VIAJA SIN LÍMITES",font=font(27,True),fill=(255,255,255,255))
-    d.text((500,1184),f"{idx+1:02d}/08",font=font(21,True),fill=(91,235,214,255))
+        draw.text(
+            (55, y),
+            line,
+            font=sub_font,
+            fill=(245, 250, 255, 255),
+            stroke_width=2,
+            stroke_fill=(0, 0, 0, 130)
+        )
+        y += 43
+
+    # Marca
+    draw.rounded_rectangle(
+        (35, 1160, 685, 1235),
+        radius=22,
+        fill=(2, 15, 35, 225)
+    )
+
+    draw.text(
+        (65, 1180),
+        "VIAJA SIN LÍMITES",
+        font=get_font(25, True),
+        fill=(255, 255, 255, 255)
+    )
+
+    draw.text(
+        (570, 1185),
+        f"{idx+1:02d}/08",
+        font=get_font(20, True),
+        fill=(80, 235, 210, 255)
+    )
+
     return im
 
-def fallback_script(topic, category):
-    hooks = [
-        f"¿Estás pensando en viajar? Hoy te contamos algo importante sobre {topic}.",
-        f"Antes de elegir, hay detalles de {topic} que conviene conocer.",
-        f"Si estás planeando tus próximas vacaciones, prestá atención a esto."
-    ]
-    points = [
-        "Primero, compará la ubicación y el tiempo de traslado a los lugares que querés visitar.",
-        "Segundo, revisá qué incluye realmente la tarifa: comidas, equipaje, traslados y servicios.",
-        "Tercero, mirá opiniones recientes y comprobá las condiciones de cancelación.",
-        "No te quedes solamente con el precio inicial: compará el paquete completo."
-    ]
+
+# -------------------------------
+# GUIONES
+# -------------------------------
+
+def demo_script(topic, category):
     return {
-      "hook": hooks[0],
-      "scenes": [
-        {"title":topic,"subtitle":hooks[0]},
-        {"title":"Elegí con información","subtitle":points[0]},
-        {"title":"Revisá qué incluye","subtitle":points[1]},
-        {"title":"Opiniones recientes","subtitle":points[2]},
-        {"title":"Compará el total","subtitle":points[3]},
-        {"title":"Evitá sorpresas","subtitle":"La mejor opción depende de tus fechas, presupuesto y forma de viajar."},
-        {"title":"Planificá mejor","subtitle":"Un buen asesoramiento te ayuda a comparar alternativas."},
-        {"title":"Cotizá tu viaje","subtitle":"Comentá tu destino, fechas y ciudad de salida."}
-      ],
-      "narration":" ".join([hooks[0]]+points+["La mejor opción depende de tus fechas y presupuesto. En Viaja Sin Límites te ayudamos a comparar alternativas. Comentá tu destino, fechas y ciudad de salida y te preparamos una cotización."])
+        "scenes": [
+            {
+                "title": topic,
+                "subtitle": "Descubrí lo que necesitás saber."
+            },
+            {
+                "title": "La ubicación importa",
+                "subtitle": "Revisá distancias y zonas antes de reservar."
+            },
+            {
+                "title": "Qué incluye",
+                "subtitle": "Comidas, equipaje y traslados."
+            },
+            {
+                "title": "Mirá las opiniones",
+                "subtitle": "Prestá atención a comentarios recientes."
+            },
+            {
+                "title": "Compará opciones",
+                "subtitle": "No te quedes solamente con el precio."
+            },
+            {
+                "title": "Elegí tu experiencia",
+                "subtitle": "Cada viajero tiene necesidades diferentes."
+            },
+            {
+                "title": "Planificá mejor",
+                "subtitle": "Informate antes de tomar una decisión."
+            },
+            {
+                "title": "Viajá sin límites",
+                "subtitle": "Te ayudamos a encontrar tu próximo viaje."
+            }
+        ],
+        "narration": (
+            f"¿Estás pensando en viajar? Hoy vamos a hablar de {topic}. "
+            "Primero, revisá bien la ubicación y las distancias. "
+            "Segundo, comprobá qué servicios incluye la tarifa. "
+            "Tercero, prestá atención a las opiniones recientes. "
+            "También es importante comparar las alternativas y "
+            "las condiciones de cada propuesta. No siempre la opción "
+            "más económica es la que más te conviene. "
+            "En Viaja Sin Límites te ayudamos a organizar tus vacaciones. "
+            "Comentá tu destino, fechas y ciudad de salida "
+            "y prepararemos una cotización."
+        )
     }
 
-def ask_claude(topic, category, api_key):
+
+def claude_script(topic, category, key):
     import anthropic
-    client = anthropic.Anthropic(api_key=api_key)
-    prompt = f"""Creá contenido para un video turístico vertical de 60 segundos de Viaja Sin Límites.
-Tema: {topic}. Categoría: {category}. Público: Argentina y Latinoamérica.
-Estilo visual: animación 3D estilizada, dioramas tropicales, mapas y motion graphics. No usar fotografías ni imágenes reales.
-Devolvé SOLO JSON válido con esta estructura:
-{{"hook":"gancho breve","scenes":[{{"title":"máximo 6 palabras","subtitle":"frase breve de pantalla"}} x8],"narration":"locución completa en español rioplatense, 115 a 135 palabras"}}
-No inventes precios, rankings, nombres de hoteles ni datos verificables. Si el tema requiere datos concretos, expresá que deben verificarse antes de publicar. CTA final: pedir destino, fechas y ciudad de salida."""
-    msg=client.messages.create(model="claude-sonnet-4-5", max_tokens=1800, messages=[{"role":"user","content":prompt}])
-    raw="".join(b.text for b in msg.content if getattr(b,"type",None)=="text")
-    raw=re.sub(r"^```(?:json)?|```$","",raw.strip(),flags=re.M)
+
+    client = anthropic.Anthropic(api_key=key)
+
+    prompt = f"""
+Creá un guion turístico para Viaja Sin Límites.
+
+Tema: {topic}
+Categoría: {category}
+Público: Argentina y Latinoamérica.
+
+Generá exactamente 8 escenas.
+Cada título debe tener máximo 6 palabras.
+Cada subtítulo debe ser breve.
+La narración debe tener entre 90 y 120 palabras.
+Usá español rioplatense.
+No inventes precios ni datos verificables.
+Terminá invitando a consultar destino, fechas y salida.
+
+Respondé únicamente JSON:
+{{
+ "scenes": [
+  {{"title":"Título","subtitle":"Texto"}}
+ ],
+ "narration":"Narración completa"
+}}
+"""
+
+    response = client.messages.create(
+        model="claude-sonnet-4-5",
+        max_tokens=1800,
+        messages=[{"role": "user", "content": prompt}]
+    )
+
+    raw = "".join(
+        block.text for block in response.content
+        if getattr(block, "type", "") == "text"
+    )
+
+    raw = re.sub(
+        r"^```(?:json)?|```$",
+        "",
+        raw.strip(),
+        flags=re.M
+    )
+
     return json.loads(raw)
 
-async def make_voice(text, path, voice):
-    communicate=edge_tts.Communicate(text, voice)
-    await communicate.save(str(path))
 
-def render_video(data, outpath, voice, seconds=60):
-    scenes=data.get("scenes",[])[:8]
-    while len(scenes)<8:
-        scenes.append({"title":"Viajá mejor","subtitle":"Informate antes de reservar."})
-    # voice generation
-    audio_path=outpath.with_suffix(".mp3")
-    asyncio.run(make_voice(data["narration"], audio_path, voice))
-    audio=AudioFileClip(str(audio_path))
-    total=max(seconds, int(audio.duration)+2)
-    # create 8 scenes, 3D-inspired animated artwork rendered frame-by-frame
-    with tempfile.TemporaryDirectory(prefix="vsl_frames_") as frame_dir:
-        frame_paths=[]
-        nframes=int(total*FPS)
-        for frame in range(nframes):
-            t=frame/FPS
-            idx=min(7,int(t/total*8))
-            local=t-(idx*total/8)
-            sc=scenes[idx]
-            im=draw_scene(local,idx,sc.get("title",""),sc.get("subtitle",""),"VIAJÁ CON INFORMACIÓN")
-            fp=Path(frame_dir)/f"frame_{frame:05d}.jpg"
-            im.save(fp, quality=88, optimize=True)
-            frame_paths.append(str(fp))
-        clip=ImageSequenceClip(frame_paths, fps=FPS)
-        clip=clip.set_duration(total)
-        clip=clip.set_audio(audio)
-        clip.write_videofile(str(outpath),fps=FPS,codec="libx264",audio_codec="aac",preset="ultrafast",threads=4,logger=None)
+# -------------------------------
+# VOZ Y VIDEO
+# -------------------------------
+
+async def generate_voice(text, path, voice):
+    communication = edge_tts.Communicate(text, voice)
+    await communication.save(str(path))
+
+
+def render_video(data, output, voice, seconds):
+    scenes = data["scenes"][:8]
+
+    while len(scenes) < 8:
+        scenes.append({
+            "title": "Viajá mejor",
+            "subtitle": "Informate antes de reservar."
+        })
+
+    audio_path = output.with_suffix(".mp3")
+
+    asyncio.run(
+        generate_voice(
+            data["narration"],
+            audio_path,
+            voice
+        )
+    )
+
+    audio = AudioFileClip(str(audio_path))
+    duration = max(seconds, int(audio.duration) + 2)
+
+    total_frames = int(duration * FPS)
+
+    with tempfile.TemporaryDirectory() as folder:
+        paths = []
+
+        for frame in range(total_frames):
+            t = frame / FPS
+            idx = min(7, int(t / duration * 8))
+
+            local_time = t - (idx * duration / 8)
+
+            scene = scenes[idx]
+
+            im = draw_scene(
+                local_time,
+                idx,
+                scene.get("title", ""),
+                scene.get("subtitle", ""),
+                "DESCUBRÍ TU PRÓXIMO DESTINO"
+            )
+
+            path = Path(folder) / f"{frame:05d}.jpg"
+            im.save(path, quality=88)
+            paths.append(str(path))
+
+        clip = ImageSequenceClip(paths, fps=FPS)
+        clip = clip.set_duration(duration)
+        clip = clip.set_audio(audio)
+
+        clip.write_videofile(
+            str(output),
+            fps=FPS,
+            codec="libx264",
+            audio_codec="aac",
+            preset="ultrafast",
+            threads=2,
+            logger=None
+        )
+
         clip.close()
+
     audio.close()
-    return total
+    return duration
 
-st.set_page_config(page_title="Viaja Sin Límites · Video Studio", page_icon="✈️", layout="centered")
-APP_PASSWORD = st.secrets.get("APP_PASSWORD", "")
-if APP_PASSWORD:
-    entered_password = st.text_input("Contraseña de acceso", type="password")
-    if entered_password != APP_PASSWORD:
-        st.title("✈️ Viaja Sin Límites AI Studio")
-        st.info("Ingresá la contraseña para abrir tu generador.")
+
+# -------------------------------
+# INTERFAZ
+# -------------------------------
+
+st.set_page_config(
+    page_title="Viaja Sin Límites 3D Studio",
+    page_icon="✈️",
+    layout="centered"
+)
+
+st.title("✈️ VIAJA SIN LÍMITES")
+st.subheader("AI VIDEO STUDIO 2.0")
+
+st.markdown(
+    "### Tu estudio de producción turística"
+)
+
+st.info(
+    "Generador experimental con ilustraciones 3D simuladas, "
+    "animaciones, voz masculina y videos verticales."
+)
+
+password = st.secrets.get("APP_PASSWORD", "")
+
+if password:
+    entered = st.text_input(
+        "Contraseña",
+        type="password"
+    )
+
+    if entered != password:
+        st.warning("Ingresá tu contraseña.")
         st.stop()
-else:
-    st.warning("La app todavía no tiene contraseña. Configurá APP_PASSWORD en Streamlit → Settings → Secrets antes de compartir el enlace.")
 
-st.title("✈️ Viaja Sin Límites")
-st.caption("Generador local de videos turísticos · prototipo 3D estilizado")
-st.info("Esta primera versión crea escenas 2.5D animadas (ilustración con profundidad), voz masculina y MP4 vertical. No genera modelos 3D complejos todavía.")
-topic=st.text_input("Título del video", "5 hoteles económicos en Punta Cana")
-category=st.selectbox("Categoría", ["Hoteles","Destinos","Consejos de viaje","Comparativas"])
-voice=st.selectbox("Voz masculina", ["es-AR-TomasNeural","es-MX-JorgeNeural","es-ES-AlvaroNeural"])
-saved_api_key = st.secrets.get("ANTHROPIC_API_KEY", "")
-api_key=st.text_input("Claude API key (opcional)", type="password", value=saved_api_key, help="Claude Pro no incluye uso de API. También podés configurar ANTHROPIC_API_KEY en Streamlit → Settings → Secrets. Si no ingresás una clave, se usa un guion de demostración.")
-if st.button("🎬 Generar video", type="primary", use_container_width=True):
+topic = st.text_input(
+    "Tema del video",
+    "5 hoteles increíbles de Punta Cana"
+)
+
+category = st.selectbox(
+    "Categoría",
+    [
+        "Hoteles",
+        "Destinos",
+        "Consejos de viaje",
+        "Comparativas",
+        "Ofertas turísticas"
+    ]
+)
+
+voice = st.selectbox(
+    "Locutor masculino",
+    [
+        "es-AR-TomasNeural",
+        "es-MX-JorgeNeural",
+        "es-ES-AlvaroNeural"
+    ]
+)
+
+duration = st.select_slider(
+    "Duración aproximada",
+    options=[30, 45, 60],
+    value=30
+)
+
+api_key = st.text_input(
+    "Claude API Key (opcional)",
+    value=st.secrets.get("ANTHROPIC_API_KEY", ""),
+    type="password"
+)
+
+st.caption(
+    "Sin API Key se utiliza un guion automático de demostración."
+)
+
+if st.button(
+    "🎬 GENERAR MI VIDEO",
+    type="primary",
+    use_container_width=True
+):
     if not topic.strip():
-        st.error("Escribí un título.")
-    else:
-        try:
-            with st.spinner("Preparando guion..."):
-                if api_key.strip():
-                    data=ask_claude(topic,category,api_key.strip())
-                else:
-                    data=fallback_script(topic,category)
-            with st.expander("Ver guion y escenas"):
-                st.json(data)
-            out=OUT / (re.sub(r"[^a-zA-Z0-9_-]+","_",topic)[:45].strip("_")+".mp4")
-            with st.spinner("Generando voz y renderizando video. Puede tardar varios minutos..."):
-                duration=render_video(data,out,voice)
-            st.success(f"Video terminado: {duration} segundos")
-            st.video(str(out))
-            st.download_button("⬇️ Descargar MP4", data=out.read_bytes(), file_name=out.name, mime="video/mp4", use_container_width=True)
-        except Exception as e:
-            st.error(f"No se pudo generar el video: {e}")
-            st.exception(e)
-st.caption("Los datos de hoteles, precios y disponibilidad deben verificarse antes de publicar.")
+        st.error("Escribí un tema.")
+        st.stop()
+
+    try:
+        with st.spinner("Creando el guion..."):
+            if api_key.strip():
+                data = claude_script(
+                    topic,
+                    category,
+                    api_key.strip()
+                )
+            else:
+                data = demo_script(topic, category)
+
+        st.success("Guion preparado.")
+
+        with st.expander("Ver guion"):
+            st.json(data)
+
+        filename = re.sub(
+            r"[^a-zA-Z0-9_-]+",
+            "_",
+            topic
+        )[:40]
+
+        output = OUT / f"{filename}.mp4"
+
+        with st.spinner(
+            "Renderizando escenas y generando voz. "
+            "No cierres la aplicación..."
+        ):
+            final_duration = render_video(
+                data,
+                output,
+                voice,
+                duration
+            )
+
+        st.success(
+            f"¡Video terminado! Duración: {final_duration} segundos."
+        )
+
+        st.video(str(output))
+
+        st.download_button(
+            "⬇️ DESCARGAR VIDEO MP4",
+            data=output.read_bytes(),
+            file_name=output.name,
+            mime="video/mp4",
+            use_container_width=True
+        )
+
+    except Exception as error:
+        st.error(f"Error al generar el video: {error}")
+        st.exception(error)
+
+st.divider()
+
+st.caption(
+    "VIAJA SIN LÍMITES · Estudio de producción audiovisual"
+)
