@@ -1,0 +1,7 @@
+streamlit>=1.41,<2
+moviepy==1.0.3
+Pillow>=10.4
+numpy<2
+edge-tts>=6.1.12
+anthropic>=0.40
+imageio-ffmpeg>=0.5
