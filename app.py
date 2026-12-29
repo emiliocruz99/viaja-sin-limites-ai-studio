@@ -1,719 +1,478 @@
-import os
-import re
-import json
-import math
-import asyncio
-import tempfile
-from pathlib import Path
 
 import streamlit as st
-import numpy as np
-from PIL import Image, ImageDraw, ImageFont, ImageFilter
-from moviepy.editor import ImageSequenceClip, AudioFileClip
-import edge_tts
-
-W, H, FPS = 720, 1280, 15
-OUT = Path("outputs")
-OUT.mkdir(exist_ok=True)
-
-# -------------------------------
-# CONFIGURACION
-# -------------------------------
-
-def get_font(size, bold=False):
-    paths = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
-        if bold else
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Bold.ttf"
-        if bold else
-        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf"
-    ]
-
-    for path in paths:
-        if os.path.exists(path):
-            return ImageFont.truetype(path, size)
-
-    return ImageFont.load_default()
-
-
-def gradient(t, scene):
-    top = np.array([5, 18, 48], dtype=float)
-    bottom = np.array([0, 125, 145], dtype=float)
-
-    y = np.linspace(0, 1, H)[:, None, None]
-    arr = top * (1-y) + bottom * y
-    arr = np.repeat(arr, W, axis=1)
-
-    yy, xx = np.mgrid[0:H, 0:W]
-    cx = W * (0.5 + 0.15 * math.sin(t * 0.4))
-    cy = H * 0.35
-
-    glow = np.exp(
-        -(((xx-cx)/(W*0.6))**2 +
-          ((yy-cy)/(H*0.4))**2)
-    ) * 38
-
-    arr = np.clip(arr + glow[:, :, None], 0, 255)
-
-    return Image.fromarray(arr.astype("uint8"), "RGB")
-
-
-def rounded_text(draw, xy, text, fnt, fill, anchor=None):
-    draw.text(
-        xy,
-        text,
-        font=fnt,
-        fill=fill,
-        stroke_width=2,
-        stroke_fill=(0, 0, 0, 110),
-        anchor=anchor
-    )
-
-
-def wrap_text(draw, text, fnt, max_width):
-    words = str(text).split()
-    lines = []
-    current = ""
-
-    for word in words:
-        test = (current + " " + word).strip()
-
-        if draw.textbbox((0, 0), test, font=fnt)[2] < max_width:
-            current = test
-        else:
-            if current:
-                lines.append(current)
-            current = word
-
-    if current:
-        lines.append(current)
-
-    return lines
-
-
-# -------------------------------
-# ESCENAS VISUALES
-# -------------------------------
-
-def draw_sun(draw, t):
-    x = 530 + int(math.sin(t) * 15)
-    y = 420
-
-    draw.ellipse(
-        (x-85, y-85, x+85, y+85),
-        fill=(255, 194, 100, 45)
-    )
-
-    draw.ellipse(
-        (x-57, y-57, x+57, y+57),
-        fill=(255, 213, 135, 255)
-    )
-
-
-def draw_ocean(draw, t):
-    draw.polygon(
-        [(0, 780), (720, 700), (720, 1280), (0, 1280)],
-        fill=(0, 105, 140, 255)
-    )
-
-    for i in range(12):
-        y = 820 + i * 37
-        shift = int(math.sin(t*1.5+i)*30)
-
-        draw.arc(
-            (-100+shift, y, 850+shift, y+90),
-            0, 180,
-            fill=(100, 230, 230, 150),
-            width=4
-        )
-
-
-def draw_palm(draw, x, y, scale=1):
-    draw.line(
-        (x, y, x+35*scale, y-260*scale),
-        fill=(100, 65, 40, 255),
-        width=int(17*scale)
-    )
-
-    cx = x + 35*scale
-    cy = y - 260*scale
-
-    for angle in [-165, -140, -115, -90, -65, -40, -15]:
-        ex = cx + 145*scale*math.cos(math.radians(angle))
-        ey = cy + 85*scale*math.sin(math.radians(angle))
-
-        draw.line(
-            (cx, cy, ex, ey),
-            fill=(35, 165, 100, 255),
-            width=int(17*scale)
-        )
-
-
-def draw_island(draw, t):
-    draw_sun(draw, t)
-    draw_ocean(draw, t)
-
-    # Islas en profundidad
-    draw.polygon(
-        [(0, 790), (150, 570), (310, 760),
-         (470, 560), (720, 770), (720, 920), (0, 920)],
-        fill=(20, 105, 90, 255)
-    )
-
-    draw.polygon(
-        [(0, 850), (190, 690), (360, 830),
-         (530, 680), (720, 850), (720, 1020), (0, 1020)],
-        fill=(8, 75, 70, 255)
-    )
-
-    draw_palm(draw, 100, 920, 1.0)
-    draw_palm(draw, 610, 930, 0.7)
-
-
-def draw_hotel(draw, t):
-    draw_sun(draw, t)
-
-    # Edificio con volumen
-    draw.polygon(
-        [(175, 500), (450, 410), (565, 475),
-         (565, 890), (175, 980)],
-        fill=(225, 235, 235, 255)
-    )
-
-    draw.polygon(
-        [(450, 410), (565, 475), (565, 890), (450, 830)],
-        fill=(125, 165, 175, 255)
-    )
-
-    # Ventanas
-    for row in range(6):
-        for col in range(4):
-            x = 210 + col*55
-            y = 540 + row*55 - col*15
-
-            draw.rounded_rectangle(
-                (x, y, x+32, y+40),
-                radius=5,
-                fill=(25, 105, 145, 255)
-            )
-
-    # Piscina
-    draw.polygon(
-        [(20, 1000), (500, 900), (720, 1010),
-         (220, 1140)],
-        fill=(25, 195, 220, 255)
-    )
-
-    draw.line(
-        (60, 1020, 510, 930),
-        fill=(180, 250, 255, 220),
-        width=7
-    )
-
-
-def draw_globe(draw, t):
-    cx, cy = 360, 780
-    r = 215
-
-    draw.ellipse(
-        (cx-r-15, cy-r-15, cx+r+15, cy+r+15),
-        fill=(0, 175, 190, 50)
-    )
-
-    draw.ellipse(
-        (cx-r, cy-r, cx+r, cy+r),
-        fill=(15, 90, 150, 255),
-        outline=(130, 230, 245, 255),
-        width=7
-    )
-
-    # Meridianos
-    for width in [65, 125, 180]:
-        draw.ellipse(
-            (cx-width, cy-r, cx+width, cy+r),
-            outline=(120, 220, 235, 150),
-            width=3
-        )
-
-    for offset in [-100, 0, 100]:
-        draw.arc(
-            (cx-r, cy-r+offset, cx+r, cy+r+offset),
-            0, 180,
-            fill=(120, 220, 235, 170),
-            width=3
-        )
-
-    # Ruta aérea
-    draw.arc(
-        (cx-r-35, cy-r-20, cx+r+35, cy+r+40),
-        190, 340,
-        fill=(255, 220, 120, 255),
-        width=5
-    )
-
-    # Avión
-    px = cx + int(math.cos(t)*170)
-    py = cy + int(math.sin(t)*80)
-
-    draw.polygon(
-        [(px, py-18), (px+45, py),
-         (px, py+18), (px+8, py)],
-        fill=(255, 255, 255, 255)
-    )
-
-
-def draw_city(draw, t):
-    draw_sun(draw, t)
-
-    buildings = [
-        (40, 650, 160, 1000),
-        (170, 520, 290, 1000),
-        (310, 600, 430, 1000),
-        (455, 470, 590, 1000),
-        (610, 640, 720, 1000)
-    ]
-
-    for i, (x1, y1, x2, y2) in enumerate(buildings):
-        draw.rectangle(
-            (x1, y1, x2, y2),
-            fill=(25+i*9, 75+i*8, 110+i*8, 255)
-        )
-
-        for x in range(x1+15, x2-10, 30):
-            for y in range(y1+25, y2-30, 45):
-                draw.rectangle(
-                    (x, y, x+13, y+20),
-                    fill=(255, 220, 135, 230)
-                )
-
-    draw.rectangle(
-        (0, 1000, 720, 1280),
-        fill=(4, 45, 70, 255)
-    )
-
-
-def draw_scene(t, idx, title, subtitle, label):
-    im = gradient(t, idx)
-    draw = ImageDraw.Draw(im, "RGBA")
-
-    scene_type = idx % 5
-
-    if scene_type == 0 or scene_type == 1:
-        draw_island(draw, t)
-    elif scene_type == 2:
-        draw_hotel(draw, t)
-    elif scene_type == 3:
-        draw_globe(draw, t)
-    else:
-        draw_city(draw, t)
-
-    # Particulas
-    for i in range(30):
-        x = int((i*91 + t*20*(i%3+1)) % W)
-        y = int((i*173 + 100) % H)
-
-        draw.ellipse(
-            (x, y, x+4, y+4),
-            fill=(255, 255, 255, 100)
-        )
-
-    # Panel principal
-    draw.rounded_rectangle(
-        (35, 105, 685, 445),
-        radius=35,
-        fill=(2, 15, 38, 205),
-        outline=(100, 230, 235, 120),
-        width=3
-    )
-
-    draw.text(
-        (70, 140),
-        label.upper(),
-        font=get_font(23, True),
-        fill=(80, 235, 210, 255)
-    )
-
-    title_font = get_font(47, True)
-    lines = wrap_text(draw, title, title_font, 550)
-
-    y = 200
-    for line in lines[:3]:
-        rounded_text(
-            draw,
-            (70, y),
-            line,
-            title_font,
-            (255, 255, 255, 255)
-        )
-        y += 62
-
-    draw.rounded_rectangle(
-        (70, 390, 220, 397),
-        radius=4,
-        fill=(65, 230, 210, 255)
-    )
-
-    # Subtitulo
-    sub_font = get_font(28)
-    sublines = wrap_text(draw, subtitle, sub_font, 560)
-
-    y = 480
-    for line in sublines[:3]:
-        draw.text(
-            (55, y),
-            line,
-            font=sub_font,
-            fill=(245, 250, 255, 255),
-            stroke_width=2,
-            stroke_fill=(0, 0, 0, 130)
-        )
-        y += 43
-
-    # Marca
-    draw.rounded_rectangle(
-        (35, 1160, 685, 1235),
-        radius=22,
-        fill=(2, 15, 35, 225)
-    )
-
-    draw.text(
-        (65, 1180),
-        "VIAJA SIN LÍMITES",
-        font=get_font(25, True),
-        fill=(255, 255, 255, 255)
-    )
-
-    draw.text(
-        (570, 1185),
-        f"{idx+1:02d}/08",
-        font=get_font(20, True),
-        fill=(80, 235, 210, 255)
-    )
-
-    return im
-
-
-# -------------------------------
-# GUIONES
-# -------------------------------
-
-def demo_script(topic, category):
-    return {
-        "scenes": [
-            {
-                "title": topic,
-                "subtitle": "Descubrí lo que necesitás saber."
-            },
-            {
-                "title": "La ubicación importa",
-                "subtitle": "Revisá distancias y zonas antes de reservar."
-            },
-            {
-                "title": "Qué incluye",
-                "subtitle": "Comidas, equipaje y traslados."
-            },
-            {
-                "title": "Mirá las opiniones",
-                "subtitle": "Prestá atención a comentarios recientes."
-            },
-            {
-                "title": "Compará opciones",
-                "subtitle": "No te quedes solamente con el precio."
-            },
-            {
-                "title": "Elegí tu experiencia",
-                "subtitle": "Cada viajero tiene necesidades diferentes."
-            },
-            {
-                "title": "Planificá mejor",
-                "subtitle": "Informate antes de tomar una decisión."
-            },
-            {
-                "title": "Viajá sin límites",
-                "subtitle": "Te ayudamos a encontrar tu próximo viaje."
-            }
-        ],
-        "narration": (
-            f"¿Estás pensando en viajar? Hoy vamos a hablar de {topic}. "
-            "Primero, revisá bien la ubicación y las distancias. "
-            "Segundo, comprobá qué servicios incluye la tarifa. "
-            "Tercero, prestá atención a las opiniones recientes. "
-            "También es importante comparar las alternativas y "
-            "las condiciones de cada propuesta. No siempre la opción "
-            "más económica es la que más te conviene. "
-            "En Viaja Sin Límites te ayudamos a organizar tus vacaciones. "
-            "Comentá tu destino, fechas y ciudad de salida "
-            "y prepararemos una cotización."
-        )
-    }
-
-
-def claude_script(topic, category, key):
-    import anthropic
-
-    client = anthropic.Anthropic(api_key=key)
-
-    prompt = f"""
-Creá un guion turístico para Viaja Sin Límites.
-
-Tema: {topic}
-Categoría: {category}
-Público: Argentina y Latinoamérica.
-
-Generá exactamente 8 escenas.
-Cada título debe tener máximo 6 palabras.
-Cada subtítulo debe ser breve.
-La narración debe tener entre 90 y 120 palabras.
-Usá español rioplatense.
-No inventes precios ni datos verificables.
-Terminá invitando a consultar destino, fechas y salida.
-
-Respondé únicamente JSON:
-{{
- "scenes": [
-  {{"title":"Título","subtitle":"Texto"}}
- ],
- "narration":"Narración completa"
-}}
-"""
-
-    response = client.messages.create(
-        model="claude-sonnet-4-5",
-        max_tokens=1800,
-        messages=[{"role": "user", "content": prompt}]
-    )
-
-    raw = "".join(
-        block.text for block in response.content
-        if getattr(block, "type", "") == "text"
-    )
-
-    raw = re.sub(
-        r"^```(?:json)?|```$",
-        "",
-        raw.strip(),
-        flags=re.M
-    )
-
-    return json.loads(raw)
-
-
-# -------------------------------
-# VOZ Y VIDEO
-# -------------------------------
-
-async def generate_voice(text, path, voice):
-    communication = edge_tts.Communicate(text, voice)
-    await communication.save(str(path))
-
-
-def render_video(data, output, voice, seconds):
-    scenes = data["scenes"][:8]
-
-    while len(scenes) < 8:
-        scenes.append({
-            "title": "Viajá mejor",
-            "subtitle": "Informate antes de reservar."
-        })
-
-    audio_path = output.with_suffix(".mp3")
-
-    asyncio.run(
-        generate_voice(
-            data["narration"],
-            audio_path,
-            voice
-        )
-    )
-
-    audio = AudioFileClip(str(audio_path))
-    duration = max(seconds, int(audio.duration) + 2)
-
-    total_frames = int(duration * FPS)
-
-    with tempfile.TemporaryDirectory() as folder:
-        paths = []
-
-        for frame in range(total_frames):
-            t = frame / FPS
-            idx = min(7, int(t / duration * 8))
-
-            local_time = t - (idx * duration / 8)
-
-            scene = scenes[idx]
-
-            im = draw_scene(
-                local_time,
-                idx,
-                scene.get("title", ""),
-                scene.get("subtitle", ""),
-                "DESCUBRÍ TU PRÓXIMO DESTINO"
-            )
-
-            path = Path(folder) / f"{frame:05d}.jpg"
-            im.save(path, quality=88)
-            paths.append(str(path))
-
-        clip = ImageSequenceClip(paths, fps=FPS)
-        clip = clip.set_duration(duration)
-        clip = clip.set_audio(audio)
-
-        clip.write_videofile(
-            str(output),
-            fps=FPS,
-            codec="libx264",
-            audio_codec="aac",
-            preset="ultrafast",
-            threads=2,
-            logger=None
-        )
-
-        clip.close()
-
-    audio.close()
-    return duration
-
-
-# -------------------------------
-# INTERFAZ
-# -------------------------------
+import streamlit.components.v1 as components
+import json
 
 st.set_page_config(
-    page_title="Viaja Sin Límites 3D Studio",
+    page_title="Viaja Sin Límites 3D",
     page_icon="✈️",
     layout="centered"
 )
 
-st.title("✈️ VIAJA SIN LÍMITES")
-st.subheader("AI VIDEO STUDIO 2.0")
+st.title("✈️ Viaja Sin Límites AI Studio")
+st.caption("Generador automático de animaciones 3D")
 
-st.markdown(
-    "### Tu estudio de producción turística"
+titulo = st.text_input(
+    "¿Qué video querés crear?",
+    placeholder="Ej: 5 errores que pueden costarte caro en Brasil"
 )
 
-st.info(
-    "Generador experimental con ilustraciones 3D simuladas, "
-    "animaciones, voz masculina y videos verticales."
-)
+if not titulo:
+    st.info("Escribí un título para preparar tu video.")
+    st.stop()
 
-password = st.secrets.get("APP_PASSWORD", "")
+titulo_js = json.dumps(titulo, ensure_ascii=False)
 
-if password:
-    entered = st.text_input(
-        "Contraseña",
-        type="password"
-    )
+html = r"""
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+* { box-sizing: border-box; }
+body {
+    margin:0;
+    background:#050b18;
+    color:white;
+    font-family:Arial,sans-serif;
+    text-align:center;
+}
+#stage {
+    width:100%;
+    max-width:540px;
+    aspect-ratio:9/16;
+    margin:auto;
+    position:relative;
+    overflow:hidden;
+    border-radius:14px;
+    background:#06152c;
+}
+canvas { display:block; width:100%; height:100%; }
+#headline {
+    position:absolute;
+    top:8%;
+    left:5%;
+    width:90%;
+    font-size:clamp(22px,5vw,36px);
+    line-height:1.2;
+    font-weight:900;
+    text-transform:uppercase;
+    color:white;
+    text-shadow:0 3px 12px #00152e, 0 0 20px #168cff;
+    pointer-events:none;
+}
+#subtitle {
+    position:absolute;
+    bottom:9%;
+    left:5%;
+    width:90%;
+    font-size:17px;
+    font-weight:bold;
+    text-shadow:0 2px 8px black;
+}
+button, a {
+    display:inline-block;
+    padding:14px 20px;
+    margin:12px 4px;
+    border:0;
+    border-radius:10px;
+    background:#087cf0;
+    color:white;
+    font-size:15px;
+    font-weight:bold;
+    text-decoration:none;
+}
+button:disabled { opacity:.5; }
+#status { color:#9dcfff; font-size:13px; }
+</style>
+</head>
+<body>
 
-    if entered != password:
-        st.warning("Ingresá tu contraseña.")
-        st.stop()
+<div id="stage">
+  <div id="headline"></div>
+  <div id="subtitle">VIAJA SIN LÍMITES ✈️</div>
+</div>
 
-topic = st.text_input(
-    "Tema del video",
-    "5 hoteles increíbles de Punta Cana"
-)
+<button id="record">🎬 GENERAR VIDEO 3D</button>
+<a id="download" style="display:none">⬇️ DESCARGAR VIDEO</a>
+<p id="status">Preparando escenario...</p>
 
-category = st.selectbox(
-    "Categoría",
-    [
-        "Hoteles",
-        "Destinos",
-        "Consejos de viaje",
-        "Comparativas",
-        "Ofertas turísticas"
-    ]
-)
+<script type="module">
+import * as THREE from
+'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
 
-voice = st.selectbox(
-    "Locutor masculino",
-    [
-        "es-AR-TomasNeural",
-        "es-MX-JorgeNeural",
-        "es-ES-AlvaroNeural"
-    ]
-)
+const title = __TITLE__;
 
-duration = st.select_slider(
-    "Duración aproximada",
-    options=[30, 45, 60],
-    value=30
-)
+document.getElementById("headline").textContent = title;
 
-api_key = st.text_input(
-    "Claude API Key (opcional)",
-    value=st.secrets.get("ANTHROPIC_API_KEY", ""),
-    type="password"
+const stage = document.getElementById("stage");
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x06152c);
+scene.fog = new THREE.FogExp2(0x06152c, 0.012);
+
+const camera = new THREE.PerspectiveCamera(
+  42, 9/16, 0.1, 100
+);
+camera.position.set(0, 1, 10);
+
+const renderer = new THREE.WebGLRenderer({
+  antialias:true,
+  alpha:false,
+  powerPreference:"high-performance"
+});
+renderer.setPixelRatio(1);
+renderer.setSize(720,1280,false);
+renderer.outputColorSpace = THREE.SRGBColorSpace;
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.2;
+stage.insertBefore(renderer.domElement,stage.firstChild);
+
+// ILUMINACIÓN
+scene.add(new THREE.HemisphereLight(0xb8e4ff,0x10213c,2));
+
+const sunlight = new THREE.DirectionalLight(0xffffff,3.2);
+sunlight.position.set(5,8,7);
+scene.add(sunlight);
+
+const blueLight = new THREE.PointLight(0x168cff,30,20);
+blueLight.position.set(-5,2,3);
+scene.add(blueLight);
+
+// PLANETA
+const planetGroup = new THREE.Group();
+planetGroup.position.set(0,-1.15,-1.5);
+scene.add(planetGroup);
+
+const earthTextureCanvas = document.createElement("canvas");
+earthTextureCanvas.width = 1024;
+earthTextureCanvas.height = 512;
+const ctx = earthTextureCanvas.getContext("2d");
+
+const gradient = ctx.createLinearGradient(0,0,0,512);
+gradient.addColorStop(0,"#164e82");
+gradient.addColorStop(.5,"#167ab0");
+gradient.addColorStop(1,"#092b58");
+ctx.fillStyle=gradient;
+ctx.fillRect(0,0,1024,512);
+
+// Continentes estilizados
+ctx.fillStyle="#3c9b70";
+const continents = [
+  [160,150,100,75],[250,260,75,125],
+  [480,170,90,115],[570,250,120,130],
+  [760,150,155,85],[850,320,90,60],
+  [420,390,100,35]
+];
+continents.forEach(([x,y,w,h])=>{
+  ctx.beginPath();
+  ctx.ellipse(x,y,w,h,0,0,Math.PI*2);
+  ctx.fill();
+});
+
+const earthTexture = new THREE.CanvasTexture(earthTextureCanvas);
+earthTexture.colorSpace = THREE.SRGBColorSpace;
+
+const earth = new THREE.Mesh(
+  new THREE.SphereGeometry(2.5,96,96),
+  new THREE.MeshStandardMaterial({
+    map:earthTexture,
+    roughness:.85,
+    metalness:.08
+  })
+);
+planetGroup.add(earth);
+
+// ATMÓSFERA
+const atmosphere = new THREE.Mesh(
+  new THREE.SphereGeometry(2.58,64,64),
+  new THREE.MeshBasicMaterial({
+    color:0x36aaff,
+    transparent:true,
+    opacity:.13,
+    side:THREE.BackSide
+  })
+);
+planetGroup.add(atmosphere);
+
+// ANILLO ORBITAL
+const orbit = new THREE.Mesh(
+  new THREE.TorusGeometry(3.15,.018,12,180),
+  new THREE.MeshBasicMaterial({color:0x37cfff})
+);
+orbit.rotation.x=1.1;
+planetGroup.add(orbit);
+
+// ESTRELLAS
+const starPositions=[];
+for(let i=0;i<850;i++){
+  starPositions.push(
+    (Math.random()-.5)*28,
+    (Math.random()-.5)*40,
+    -5-Math.random()*18
+  );
+}
+const starGeo=new THREE.BufferGeometry();
+starGeo.setAttribute(
+  "position",
+  new THREE.Float32BufferAttribute(starPositions,3)
+);
+const stars=new THREE.Points(
+  starGeo,
+  new THREE.PointsMaterial({
+    color:0xffffff,
+    size:.045,
+    transparent:true,
+    opacity:.85
+  })
+);
+scene.add(stars);
+
+// NUBES
+const cloudGroup=new THREE.Group();
+scene.add(cloudGroup);
+
+const cloudMaterial=new THREE.MeshStandardMaterial({
+  color:0xe8f5ff,
+  roughness:1,
+  transparent:true,
+  opacity:.85
+});
+
+for(let i=0;i<30;i++){
+  const cloud=new THREE.Mesh(
+    new THREE.SphereGeometry(
+      .12+Math.random()*.2,12,10
+    ),
+    cloudMaterial
+  );
+  cloud.position.set(
+    (Math.random()-.5)*13,
+    (Math.random()-.5)*12,
+    -1-Math.random()*5
+  );
+  cloud.scale.set(1.8,.55,1);
+  cloudGroup.add(cloud);
+}
+
+// AVIÓN 3D
+const airplane=new THREE.Group();
+scene.add(airplane);
+
+const fuselageMaterial=new THREE.MeshStandardMaterial({
+  color:0xf5f8ff,
+  metalness:.55,
+  roughness:.28
+});
+const wingMaterial=new THREE.MeshStandardMaterial({
+  color:0x1763a7,
+  metalness:.4,
+  roughness:.3
+});
+
+const fuselage=new THREE.Mesh(
+  new THREE.CylinderGeometry(.13,.17,1.8,32),
+  fuselageMaterial
+);
+fuselage.rotation.x=Math.PI/2;
+airplane.add(fuselage);
+
+const nose=new THREE.Mesh(
+  new THREE.ConeGeometry(.13,.48,32),
+  fuselageMaterial
+);
+nose.rotation.x=-Math.PI/2;
+nose.position.z=1.12;
+airplane.add(nose);
+
+const wing=new THREE.Mesh(
+  new THREE.BoxGeometry(2.6,.09,.5),
+  wingMaterial
+);
+airplane.add(wing);
+
+const rearWing=new THREE.Mesh(
+  new THREE.BoxGeometry(.95,.07,.25),
+  fuselageMaterial
+);
+rearWing.position.z=-.73;
+airplane.add(rearWing);
+
+const fin=new THREE.Mesh(
+  new THREE.BoxGeometry(.08,.43,.35),
+  wingMaterial
+);
+fin.position.set(0,.23,-.73);
+airplane.add(fin);
+
+// MOTORES
+for(const side of [-1,1]){
+  const engine=new THREE.Mesh(
+    new THREE.CylinderGeometry(.14,.14,.48,24),
+    wingMaterial
+  );
+  engine.rotation.x=Math.PI/2;
+  engine.position.set(side*.72,-.12,.12);
+  airplane.add(engine);
+}
+
+// LUCES DE NAVEGACIÓN
+for(const side of [-1,1]){
+  const light=new THREE.Mesh(
+    new THREE.SphereGeometry(.07,12,12),
+    new THREE.MeshBasicMaterial({
+      color:side===1?0xff3333:0x22ff88
+    })
+  );
+  light.position.set(side*1.3,0,0);
+  airplane.add(light);
+}
+
+// RUTA DE VUELO
+const flightCurve=new THREE.CatmullRomCurve3([
+  new THREE.Vector3(-3.8,-.4,1),
+  new THREE.Vector3(-2.6,1.5,.8),
+  new THREE.Vector3(0,2.1,.5),
+  new THREE.Vector3(2.8,1.2,.8),
+  new THREE.Vector3(3.8,-.5,1),
+  new THREE.Vector3(1.8,-1.8,.8),
+  new THREE.Vector3(-1.7,-1.7,.8),
+  new THREE.Vector3(-3.8,-.4,1)
+],true);
+
+const routeGeometry=new THREE.TubeGeometry(
+  flightCurve,180,.025,8,true
+);
+const routeMesh=new THREE.Mesh(
+  routeGeometry,
+  new THREE.MeshBasicMaterial({
+    color:0x24d8ff,
+    transparent:true,
+    opacity:.9
+  })
+);
+scene.add(routeMesh);
+
+// PUNTOS LUMINOSOS
+const markers=[];
+for(let i=0;i<8;i++){
+  const marker=new THREE.Mesh(
+    new THREE.SphereGeometry(.07,16,16),
+    new THREE.MeshBasicMaterial({color:0xffffff})
+  );
+  marker.position.copy(flightCurve.getPointAt(i/8));
+  scene.add(marker);
+  markers.push(marker);
+}
+
+// ANIMACIÓN
+let clock=0;
+let running=true;
+
+function animate(){
+  if(!running)return;
+  requestAnimationFrame(animate);
+
+  clock+=.008;
+
+  planetGroup.rotation.y+=.0018;
+  cloudGroup.rotation.y+=.00025;
+  stars.rotation.z+=.00005;
+
+  const progress=(clock*.10)%1;
+  const position=flightCurve.getPointAt(progress);
+  const tangent=flightCurve.getTangentAt(progress);
+
+  airplane.position.copy(position);
+  airplane.lookAt(position.clone().add(tangent));
+  airplane.rotateZ(Math.sin(clock*2)*.08);
+
+  camera.position.x=Math.sin(clock*.3)*.18;
+  camera.position.y=1+Math.sin(clock*.4)*.15;
+  camera.lookAt(0,0,-.6);
+
+  renderer.render(scene,camera);
+}
+animate();
+
+// GRABACIÓN 30 SEGUNDOS
+const button=document.getElementById("record");
+const download=document.getElementById("download");
+const status=document.getElementById("status");
+
+button.addEventListener("click",()=>{
+  if(!window.MediaRecorder){
+    status.textContent="Tu navegador no admite grabación WebM.";
+    return;
+  }
+
+  const stream=renderer.domElement.captureStream(30);
+
+  const options=[
+    "video/webm;codecs=vp9",
+    "video/webm;codecs=vp8",
+    "video/webm"
+  ];
+
+  const mime=options.find(t=>MediaRecorder.isTypeSupported(t));
+
+  let recorder;
+  try{
+    recorder=new MediaRecorder(
+      stream,
+      mime?{mimeType:mime,videoBitsPerSecond:8000000}:{}
+    );
+  }catch(e){
+    status.textContent="No se pudo iniciar la grabación.";
+    stream.getTracks().forEach(t=>t.stop());
+    return;
+  }
+
+  const chunks=[];
+  recorder.ondataavailable=e=>{
+    if(e.data && e.data.size>0)chunks.push(e.data);
+  };
+
+  recorder.onstop=()=>{
+    const blob=new Blob(chunks,{
+      type:recorder.mimeType||"video/webm"
+    });
+    const url=URL.createObjectURL(blob);
+
+    download.href=url;
+    download.download="viaja-sin-limites-3d.webm";
+    download.style.display="inline-block";
+
+    status.textContent="¡Animación terminada! Descargá tu video.";
+    button.disabled=false;
+    stream.getTracks().forEach(t=>t.stop());
+  };
+
+  download.style.display="none";
+  button.disabled=true;
+  status.textContent="Grabando animación 3D durante 30 segundos...";
+
+  recorder.start(500);
+
+  setTimeout(()=>{
+    if(recorder.state==="recording")recorder.stop();
+  },30000);
+});
+</script>
+</body>
+</html>
+"""
+
+html = html.replace("__TITLE__", titulo_js)
+
+components.html(
+    html,
+    height=850,
+    scrolling=False
 )
 
 st.caption(
-    "Sin API Key se utiliza un guion automático de demostración."
-)
-
-if st.button(
-    "🎬 GENERAR MI VIDEO",
-    type="primary",
-    use_container_width=True
-):
-    if not topic.strip():
-        st.error("Escribí un tema.")
-        st.stop()
-
-    try:
-        with st.spinner("Creando el guion..."):
-            if api_key.strip():
-                data = claude_script(
-                    topic,
-                    category,
-                    api_key.strip()
-                )
-            else:
-                data = demo_script(topic, category)
-
-        st.success("Guion preparado.")
-
-        with st.expander("Ver guion"):
-            st.json(data)
-
-        filename = re.sub(
-            r"[^a-zA-Z0-9_-]+",
-            "_",
-            topic
-        )[:40]
-
-        output = OUT / f"{filename}.mp4"
-
-        with st.spinner(
-            "Renderizando escenas y generando voz. "
-            "No cierres la aplicación..."
-        ):
-            final_duration = render_video(
-                data,
-                output,
-                voice,
-                duration
-            )
-
-        st.success(
-            f"¡Video terminado! Duración: {final_duration} segundos."
-        )
-
-        st.video(str(output))
-
-        st.download_button(
-            "⬇️ DESCARGAR VIDEO MP4",
-            data=output.read_bytes(),
-            file_name=output.name,
-            mime="video/mp4",
-            use_container_width=True
-        )
-
-    except Exception as error:
-        st.error(f"Error al generar el video: {error}")
-        st.exception(error)
-
-st.divider()
-
-st.caption(
-    "VIAJA SIN LÍMITES · Estudio de producción audiovisual"
+    "Versión 3D experimental. La grabación se descarga en WebM. "
+    "La conversión a MP4 y la generación de escenas específicas "
+    "por tema se incorporarán en las siguientes versiones."
 )
